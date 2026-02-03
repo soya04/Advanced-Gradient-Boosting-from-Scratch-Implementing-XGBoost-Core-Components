@@ -1,0 +1,207 @@
+# ===============================================================
+# Imports
+# ===============================================================
+import numpy as np
+import pandas as pd
+from sklearn.metrics import roc_auc_score, f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import GradientBoostingClassifier
+import time
+
+np.random.seed(42)
+
+# ===============================================================
+# Synthetic Dataset Generation (High-Dimensional, Imbalanced)
+# ===============================================================
+
+def generate_synthetic_data(n_samples=10000, n_features=50, imbalance_ratio=0.8):
+    X = np.random.randn(n_samples, n_features)
+    true_w = np.random.randn(n_features)
+    logits = X @ true_w
+    probs = 1 / (1 + np.exp(-logits))
+
+    threshold = np.quantile(probs, imbalance_ratio)
+    y = (probs > threshold).astype(int)
+
+    return X, y
+
+X, y = generate_synthetic_data()
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+# ===============================================================
+#  Logistic Loss, Gradients (g) and Hessians (h)
+# ===============================================================
+
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def logistic_grad_hess(y_true, y_pred):
+    p = sigmoid(y_pred)
+    g = p - y_true                
+    h = p * (1.0 - p)              
+    return g, h
+
+# ===============================================================
+#  Tree Node Definition
+# ===============================================================
+
+class TreeNode:
+    def __init__(self, feature=None, threshold=None, left=None, right=None, weight=None):
+        self.feature = feature
+        self.threshold = threshold
+        self.left = left
+        self.right = right
+        self.weight = weight
+
+    def is_leaf(self):
+        return self.weight is not None
+
+# ===============================================================
+#  XGBoost-style Decision Tree
+# ===============================================================
+
+class XGBoostTree:
+    def __init__(self, max_depth=3, min_samples_split=10, lam=1.0):
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.lam = lam
+        self.root = None
+
+    def _leaf_weight(self, g, h):
+        return -np.sum(g) / (np.sum(h) + self.lam)
+
+    def _gain(self, g_left, h_left, g_right, h_right):
+        def score(g, h):
+            return (np.sum(g) ** 2) / (np.sum(h) + self.lam)
+
+        return score(g_left, h_left) + score(g_right, h_right)
+
+    def _best_split(self, X, g, h):
+        best_gain = -np.inf
+        best_feature, best_threshold = None, None
+
+        n_samples, n_features = X.shape
+
+        for feature in range(n_features):
+            thresholds = np.unique(X[:, feature])
+            for t in thresholds:
+                left_mask = X[:, feature] <= t
+                right_mask = ~left_mask
+
+                if left_mask.sum() < self.min_samples_split or right_mask.sum() < self.min_samples_split:
+                    continue
+
+                gain = self._gain(g[left_mask], h[left_mask], g[right_mask], h[right_mask])
+
+                if gain > best_gain:
+                    best_gain = gain
+                    best_feature = feature
+                    best_threshold = t
+
+        return best_feature, best_threshold
+
+    def _build(self, X, g, h, depth):
+        if depth >= self.max_depth or len(X) < self.min_samples_split:
+            return TreeNode(weight=self._leaf_weight(g, h))
+
+        feature, threshold = self._best_split(X, g, h)
+        if feature is None:
+            return TreeNode(weight=self._leaf_weight(g, h))
+
+        left_mask = X[:, feature] <= threshold
+        right_mask = ~left_mask
+
+        left = self._build(X[left_mask], g[left_mask], h[left_mask], depth + 1)
+        right = self._build(X[right_mask], g[right_mask], h[right_mask], depth + 1)
+
+        return TreeNode(feature, threshold, left, right)
+
+    def fit(self, X, g, h):
+        self.root = self._build(X, g, h, 0)
+
+    def _predict_row(self, x, node):
+        if node.is_leaf():
+            return node.weight
+        if x[node.feature] <= node.threshold:
+            return self._predict_row(x, node.left)
+        else:
+            return self._predict_row(x, node.right)
+
+    def predict(self, X):
+        return np.array([self._predict_row(x, self.root) for x in X])
+
+# ===============================================================
+# Gradient Boosting Framework
+# ===============================================================
+
+class CustomGradientBoosting:
+    def __init__(self, n_estimators=30, learning_rate=0.1, max_depth=3, lam=1.0):
+        self.n_estimators = n_estimators
+        self.learning_rate = learning_rate
+        self.max_depth = max_depth
+        self.lam = lam
+        self.trees = []
+
+    def fit(self, X, y):
+        self.base_pred = np.zeros(len(y))
+        y_pred = self.base_pred.copy()
+
+        for _ in range(self.n_estimators):
+            g, h = logistic_grad_hess(y, y_pred)
+            tree = XGBoostTree(max_depth=self.max_depth, lam=self.lam)
+            tree.fit(X, g, h)
+            update = tree.predict(X)
+            y_pred += self.learning_rate * update
+            self.trees.append(tree)
+
+    def predict_proba(self, X):
+        y_pred = np.zeros(len(X))
+        for tree in self.trees:
+            y_pred += self.learning_rate * tree.predict(X)
+        return sigmoid(y_pred)
+
+    def predict(self, X):
+        return (self.predict_proba(X) >= 0.5).astype(int)
+
+# ===============================================================
+# Training & Evaluation
+# ===============================================================
+
+start = time.time()
+custom_gbm = CustomGradientBoosting()
+custom_gbm.fit(X_train, y_train)
+custom_time = time.time() - start
+
+custom_probs = custom_gbm.predict_proba(X_test)
+custom_preds = (custom_probs >= 0.5).astype(int)
+
+custom_auc = roc_auc_score(y_test, custom_probs)
+custom_f1 = f1_score(y_test, custom_preds)
+
+start = time.time()
+sk_gbm = GradientBoostingClassifier()
+sk_gbm.fit(X_train, y_train)
+sk_time = time.time() - start
+
+sk_probs = sk_gbm.predict_proba(X_test)[:, 1]
+sk_preds = sk_gbm.predict(X_test)
+
+sk_auc = roc_auc_score(y_test, sk_probs)
+sk_f1 = f1_score(y_test, sk_preds)
+
+# ===============================================================
+#  Results Summary
+# ===============================================================
+
+results = pd.DataFrame({
+    "Model": ["Custom GBM (From Scratch)", "scikit-learn GBM"],
+    "AUC": [custom_auc, sk_auc],
+    "F1 Score": [custom_f1, sk_f1],
+    "Training Time (s)": [custom_time, sk_time]
+})
+
+print("\n=== Performance Comparison ===")
+print(results)
